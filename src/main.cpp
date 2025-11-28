@@ -2,50 +2,21 @@
 #include <jetson-utils/videoOutput.h>
 #include <jetson-utils/cudaFont.h>
 #include <signal.h>
-#include <thread>
+#include <chrono>
 #include <atomic>
-#include <vector>
+#include <thread>
 
 std::atomic<bool> signal_received{false};
-std::atomic<int> capture_count{0};
-std::atomic<int> success_count{0};
-std::atomic<int> fail_count{0};
-std::atomic<int> timeout_count{0};
+int capture_count = 0;
+int success_count = 0;
+int fail_count = 0;
+int bug_reproduced_count = 0;
 
 void sig_handler(int signo) {
     if (signo == SIGINT) {
         printf("Received SIGINT, exiting...\n");
         signal_received = true;
     }
-}
-
-void capture_thread(videoSource* input, int thread_id) {
-    printf("Capture thread %d started\n", thread_id);
-    
-    while (!signal_received) {
-        uchar3* image = NULL;
-        int status = 0;
-        
-        bool result = input->Capture(&image, 1000, &status);
-        capture_count++;
-        
-        if (result) {
-            success_count++;
-            // printf("Thread %d: SUCCESS (frame %p)\n", thread_id, (void*)image);
-        } else {
-            fail_count++;
-            if (status == videoSource::TIMEOUT) {
-                timeout_count++;
-                printf("Thread %d: TIMEOUT\n", thread_id);
-            } else {
-                printf("Thread %d: FAILED (status=%d)\n", thread_id, status);
-            }
-        }
-        
-        std::this_thread::sleep_for(std::chrono::milliseconds(5));
-    }
-    
-    printf("Capture thread %d exiting\n", thread_id);
 }
 
 int main(int argc, char** argv) {
@@ -65,56 +36,62 @@ int main(int argc, char** argv) {
     
     cudaFont* font = cudaFont::Create();
     
-    // Start capture threads (they just hammer Capture())
-    const int NUM_THREADS = 1;
-    std::vector<std::thread> threads;
-    
-    for (int i = 0; i < NUM_THREADS; i++) {
-        threads.emplace_back(capture_thread, input, i);
-    }
-    
-    // Main thread: capture + render
     while (!signal_received) {
         uchar3* image = NULL;
         int status = 0;
         
-        if (!input->Capture(&image, 1000, &status)) {
-            if (status == videoSource::TIMEOUT) {
-                continue;
+        // First capture - consumes the frame, sets mReadOnce = true
+        bool result1 = input->Capture(&image, 1000, &status);
+        capture_count++;
+        if (result1) {
+            success_count++;
+        } else {
+            fail_count++;
+            printf("First capture FAILED (status=%d)\n", status);
+        }
+        
+        // IMMEDIATELY call Capture again - no new onBuffer yet
+        // This should hit the mReadOnce guard and return NULL
+        uchar3* image2 = NULL;
+        int status2 = 0;
+        bool result2 = input->Capture(&image2, 3000, &status2);  // short timeout
+        capture_count++;
+        if (result2) {
+            success_count++;
+        } else {
+            fail_count++;
+            bug_reproduced_count++;
+            printf("Second capture FAILED (status=%d) - BUG REPRODUCED! (count=%d)\n", 
+                   status2, bug_reproduced_count);
+        }
+        
+        // Render if we got a frame
+        if (image) {
+            if (font) {
+                char str[256];
+                sprintf(str, "Captures: %d | OK: %d | Fail: %d | Bug: %d", 
+                        capture_count, success_count, fail_count, bug_reproduced_count);
+                font->OverlayText(image, input->GetWidth(), input->GetHeight(),
+                                 str, 5, 5, make_float4(255, 255, 255, 255),
+                                 make_float4(0, 0, 0, 100));
             }
-            break;
+            
+            output->Render(image, input->GetWidth(), input->GetHeight());
+            output->SetStatus("mReadOnce Bug Reproduction Test");
         }
-        
-        if (font) {
-            char str[256];
-            sprintf(str, "Threads: %d | Captures: %d | OK: %d | Fail: %d | Timeout: %d", 
-                    NUM_THREADS + 1,
-                    capture_count.load(), 
-                    success_count.load(), 
-                    fail_count.load(),
-                    timeout_count.load());
-            font->OverlayText(image, input->GetWidth(), input->GetHeight(),
-                             str, 5, 5, make_float4(255, 255, 255, 255),
-                             make_float4(0, 0, 0, 100));
-        }
-        
-        output->Render(image, input->GetWidth(), input->GetHeight());
-        output->SetStatus("Threaded Capture Test");
         
         if (!output->IsStreaming())
             break;
-    }
-    
-    signal_received = true;
-    for (auto& t : threads) {
-        t.join();
+        
+        // Wait ~30ms before next iteration
+        std::this_thread::sleep_for(std::chrono::milliseconds(30));
     }
     
     printf("\n=== Results ===\n");
-    printf("Total captures attempted: %d\n", capture_count.load());
-    printf("Successes: %d\n", success_count.load());
-    printf("Failures: %d\n", fail_count.load());
-    printf("Timeouts: %d\n", timeout_count.load());
+    printf("Total captures: %d\n", capture_count);
+    printf("Successes: %d\n", success_count);
+    printf("Failures: %d\n", fail_count);
+    printf("Bug reproduced: %d times\n", bug_reproduced_count);
     
     SAFE_DELETE(input);
     SAFE_DELETE(output);
